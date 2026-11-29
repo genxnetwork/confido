@@ -35,6 +35,16 @@ Both return objects. `createClient().verify(input)` and `.inspect_requirements(r
 return promises. `input` uses the keys `report`, `amd_chain`, `vcek`, `reference`,
 `policy`, `nonce` and `at`. `capabilities.attestedPeerAuthentication` is `false`.
 
+`verify_request_json(Uint8Array)` accepts the canonical invocation envelope and
+returns the result object. `supported_profiles()` returns core-owned profile,
+wire/schema versions and assurance scope. Offline failures throw an `Error`
+object with string `.kind`, replacing bare strings. Representation checks for
+JavaScript numbers stay in WASM; core policy/context checks are shared with the
+raw API. See the [invocation contract](../../docs/verifier-invocation.md).
+Envelopes must be caller-controlled with approved local policy and caller-selected
+nonce/time. For peer evidence, use `verify` with separate local trust inputs.
+The JS adapter checks the request byte length before copying it into WASM memory.
+
 A caller that owns a worker can pass `rpc(operation, input)` to `createClient`.
 It must dispatch `inspect` and `verify` to this SDK's offline functions and
 return their objects. The [extension](../../extension/README.md#build) uses

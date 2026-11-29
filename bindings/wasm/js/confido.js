@@ -6,6 +6,9 @@ import initialize, {
   verify as nativeVerify,
   inspect_requirements as nativeInspect,
   build_info as nativeBuildInfo,
+  verify_request_json as nativeVerifyRequestJson,
+  supported_profiles as nativeSupportedProfiles,
+  max_request_json_bytes as nativeMaxRequestJsonBytes,
 } from './_native.js';
 import {createCollector} from './collection.js';
 
@@ -29,6 +32,26 @@ export function inspect_requirements(report) {
 
 export function build_info() {
   return JSON.parse(nativeBuildInfo());
+}
+
+/** Appraise a caller-controlled verification-input-v2 request (Uint8Array).
+ * The caller must approve its policy and choose its expected nonce/time locally.
+ * For peer-supplied evidence, use verify with independent local policy/context.
+ */
+export function verify_request_json(request) {
+  if (!(request instanceof Uint8Array)) throw TypeError('Expected Uint8Array request');
+  // wasm-bindgen copies slice arguments before Rust can enforce its own budget.
+  if (request.byteLength > nativeMaxRequestJsonBytes()) {
+    const error = Error('Verifier input exceeds size limit');
+    error.kind = 'resource_limit';
+    throw error;
+  }
+  return JSON.parse(nativeVerifyRequestJson(request));
+}
+
+/** Core-owned evidence profiles, schema versions and assurance scope. */
+export function supported_profiles() {
+  return JSON.parse(nativeSupportedProfiles());
 }
 
 async function localVerifier(operation, input) {
