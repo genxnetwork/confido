@@ -22,6 +22,14 @@ pub struct VerifierSupport {
     pub scope: &'static str,
 }
 
+impl VerifierSupport {
+    /// Rust-only prepared API schemas, without changing this struct's fields or
+    /// existing serialized response.
+    pub fn configuration_schema_versions(&self) -> &'static [u32] {
+        &[crate::CONFIG_SCHEMA_VERSION]
+    }
+}
+
 pub fn supported_profiles() -> VerifierSupport {
     VerifierSupport {
         profiles: &[SupportedProfile {
