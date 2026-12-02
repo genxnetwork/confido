@@ -4,13 +4,7 @@ Confido appraises confidential-computing evidence through Veraison and returns
 the original signed EAR. Relying parties authenticate the signature and check it
 against their own challenge, request, policy selection and time window.
 
-| Component | Responsibility |
-| --- | --- |
-| `hosted/veraison` | SNP, HCL, TPM and IMA verification, CoRIM references, OPA appraisal and EAR signing |
-| `verifier` (Rust crate `confido`) | Typed context selection, bounded wire adaptation, retained expectation and EAR admission |
-| `client` and `cli` | Producer collection, C ABI and HTTPS adapters, local attempt and file handling |
-| `bindings/python` | Python collection and native/service appraisal through the same result contract |
-| `bindings/wasm` and `extension` | JavaScript collection and service appraisal, WASM admission, explicit extension UI selection |
+The [architecture and ownership map](docs/architecture.md) covers the native engine, fixed Rego models, relying-party SDKs and service. The [contract catalog](contracts/README.md) defines supported versions and exact byte identities.
 
 | Context | Required measurement proposition | Consumers |
 | --- | --- | --- |
@@ -23,4 +17,4 @@ The qualified hardware is one JAN Azure Genoa stage. The service is experimental
 Browser mTLS deployment, hardware AK residency, workload TLS binding and workload
 authorization are outside its qualification.
 
-[SDK examples](docs/snapshot-sdk.md) · [Native contract](hosted/veraison/README.md) · [Build and test](BUILDING.md) · [Qualification records](docs/README.md)
+[SDK examples](docs/protocols/snapshot-sdk.md) · [Native contract](docs/architecture.md) · [Build and test](BUILDING.md) · [Qualification records](docs/README.md)
