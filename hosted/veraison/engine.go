@@ -78,7 +78,9 @@ func NewWithLogger(signer earsigner.IEarSigner, raw []byte, diagnostics *slog.Lo
 		return nil, err
 	}
 	snapshot := cfg.SchemaVersion == 2 && cfg.Model.ID == SnapshotModel
-	if (!snapshot && (cfg.SchemaVersion != 1 || cfg.Model.ID != ModelID)) || cfg.Model.MinimumGuestSVN == nil || len(cfg.CoRIM) == 0 {
+	strict := cfg.SchemaVersion == 4 && cfg.Model.ID == StrictModel
+	measured := strict || cfg.SchemaVersion == 3 && cfg.Model.ID == MeasuredModel
+	if (!snapshot && !measured && (cfg.SchemaVersion != 1 || cfg.Model.ID != ModelID)) || cfg.Model.MinimumGuestSVN == nil || len(cfg.CoRIM) == 0 {
 		return nil, fail("invalid_policy")
 	}
 	// This invokes the SNP profile's registered CoMID triple validators;
@@ -91,6 +93,7 @@ func NewWithLogger(signer earsigner.IEarSigner, raw []byte, diagnostics *slog.Lo
 		return nil, fail("invalid_policy")
 	}
 	anchors, references := 0, 0
+	snapshotSubjects := map[string]bool{}
 	for _, tag := range rim.Tags {
 		if tag.Number != corim.ComidTag {
 			return nil, fail("invalid_policy")
@@ -105,14 +108,48 @@ func NewWithLogger(signer earsigner.IEarSigner, raw []byte, diagnostics *slog.Lo
 		if cm.Triples.ReferenceValues != nil {
 			references += len(cm.Triples.ReferenceValues.Values)
 			for _, ref := range cm.Triples.ReferenceValues.Values {
+				oid := ""
+				if ref.Environment.Class != nil && ref.Environment.Class.ClassID != nil {
+					oid, _ = ref.Environment.Class.ClassID.GetOID()
+				}
+				if (snapshot || measured) && oid == snapshotOID {
+					instance := ref.Environment.Instance
+					if instance == nil || instance.Type() != comid.BytesType || len(instance.Bytes()) != 48 {
+						return nil, fail("invalid_policy")
+					}
+					subject := string(instance.Bytes())
+					if snapshotSubjects[subject] {
+						return nil, fail("invalid_policy")
+					}
+					snapshotSubjects[subject] = true
+				}
+				if measured && oid != "1.3.6.1.4.1.3704.3.1" && oid != snapshotOID {
+					return nil, fail("invalid_policy")
+				}
+				floors := 0
+
 				launchMeasurement := false
 				for _, measurement := range ref.Measurements.Values {
 					if measurement.Key != nil {
 						key, err := measurement.Key.GetKeyUint()
+						if measured && oid != "" && oid != snapshotOID && err == nil && key == 647 {
+							if measurement.Val.SVN == nil {
+								return nil, fail("invalid_policy")
+							}
+							switch measurement.Val.SVN.Value.(type) {
+							case *comid.TaggedSVN, *comid.TaggedMinSVN:
+							default:
+								return nil, fail("invalid_policy")
+							}
+							floors++
+						}
 						if err == nil && key == 641 && measurement.Val.Digests != nil && len(*measurement.Val.Digests) > 0 {
 							launchMeasurement = true
 						}
 					}
+				}
+				if measured && oid != snapshotOID && floors != 1 {
+					return nil, fail("invalid_policy")
 				}
 				if !launchMeasurement {
 					return nil, fail("invalid_policy")
@@ -120,7 +157,7 @@ func NewWithLogger(signer earsigner.IEarSigner, raw []byte, diagnostics *slog.Lo
 			}
 		}
 	}
-	if anchors == 0 || references == 0 {
+	if anchors == 0 || references == 0 || (snapshot || measured) && len(snapshotSubjects) == 0 {
 		return nil, fail("invalid_policy")
 	}
 	if signer == nil {
@@ -162,10 +199,18 @@ func NewWithLogger(signer earsigner.IEarSigner, raw []byte, diagnostics *slog.Lo
 	}
 	rules := modelRules(*cfg.Model.MinimumGuestSVN)
 	selectedContext, selectedVersion := Context, 3
-	if snapshot {
+	if snapshot || measured {
 		selectedContext, selectedVersion = SnapshotContext, 4
 		rules = strings.Replace(rules, "} else =", " evidence.confido_authenticated_v1.snapshot_verified == true\n evidence.confido_authenticated_v1.snapshot_reference_match == true\n} else =", 1)
-		rules = strings.ReplaceAll(rules, ModelID, SnapshotModel)
+		if measured {
+			selectedContext = MeasuredContext
+			rules = strings.Replace(rules, "} else =", " evidence.confido_authenticated_v1.measurement.boot == \"match\"\n evidence.confido_authenticated_v1.measurement.exact == true\n} else =", 1)
+		}
+		if strict {
+			selectedContext = StrictContext
+			rules = strings.Replace(rules, "} else =", " evidence.confido_authenticated_v1.replay.match == true\n evidence.confido_authenticated_v1.vcek_correspondence == true\n} else =", 1)
+		}
+		rules = strings.ReplaceAll(rules, ModelID, cfg.Model.ID)
 	}
 	if err := pm.Agent.Validate(context.Background(), rules); err != nil {
 		st.Fini()
@@ -255,7 +300,7 @@ func (e *Engine) Verify(ctx context.Context, raw []byte) (output []byte, err err
 		return nil, fail("unsupported_profile")
 	}
 	nonceSize := 64
-	if e.context == SnapshotContext {
+	if e.requestVersion == 4 {
 		nonceSize = 32
 	}
 	if len(request.Nonce) != nonceSize || len(request.Evidence) == 0 {
@@ -275,14 +320,23 @@ func (e *Engine) Verify(ctx context.Context, raw []byte) (output []byte, err err
 	}
 	base := handler.MustNewSchemeImplementationWrapper(sevsnp.Descriptor, sevsnp.NewImplementation())
 	var scheme handler.ISchemeHandler = &scopedScheme{ISchemeHandler: base, data: request.Evidence}
-	if e.context == SnapshotContext {
-		scheme = &snapshotScheme{ISchemeHandler: base, raw: request.Evidence, nonce: request.Nonce, store: e.material}
+	if e.requestVersion == 4 {
+		scheme = &snapshotScheme{measured: e.context == MeasuredContext || e.context == StrictContext, strict: e.context == StrictContext, ISchemeHandler: base, raw: request.Evidence, nonce: request.Nonce, store: e.material}
 	}
 	association := map[string]any{"context": e.context, "request_sha256": digest(raw), "evidence_sha256": digest(request.Evidence), "material_sha256": e.materialSHA256, "model_sha256": e.modelSHA256}
-	if e.context == SnapshotContext {
+	if e.requestVersion == 4 {
 		association["profile"] = SnapshotProfile
 		association["coverage"] = "SNP-v2/HCL/RSA-SHA256; enrolled PCR10 and exact IMA snapshot; no replay or TLS ownership"
 		association["assumptions"] = "operator-approved platform/HCL metadata creator and CoRIM authority; no AK hardware creation/residency proof; no VCEK HWID/TCB correspondence; no revocation; current verifier clock; caller nonce reuse/attempt control; no log completeness or fresh underlying SNP assertion"
+	}
+	if e.context == MeasuredContext {
+		association["profile"] = MeasuredProfile
+		association["coverage"] = "SNP-v2/v5, HCL, RSA-SHA256 quote, enrolled PCR10, Linux SHA256 boot aggregate and exact ordered IMA baseline"
+	}
+	if e.context == StrictContext {
+		association["profile"] = StrictProfile
+		association["coverage"] = "enrolled PCR10, SHA256 boot aggregate, ordered manifest, Linux ima-ng replay and VCEK HWID/reported TCB correspondence"
+		association["assumptions"] = "JAN wire-v1 on x86 Linux; cold-boot zero PCR10; operator-approved HCL creator and CoRIM; no revocation, protected AK or workload TLS proof; current verifier clock; caller challenge window; measurement policy and collector visibility bound coverage"
 	}
 	associationKey := fmt.Sprintf("confido-native-v%d", e.requestVersion)
 	signer := associationSigner{e.signer, association, associationKey}
@@ -305,7 +359,7 @@ func (e *Engine) Verify(ctx context.Context, raw []byte) (output []byte, err err
 	_ = vts.Socket.Close()
 	defer vts.Server.Stop()
 	mediaType := sevsnp.EvidenceMediaTypeTSMJson
-	if e.context == SnapshotContext {
+	if e.requestVersion == 4 {
 		mediaType = SnapshotMediaType
 	}
 	response, err := vts.GetAttestation(ctx, &proto.AttestationToken{TenantId: "native", Data: request.Evidence, MediaType: mediaType, Nonce: request.Nonce})

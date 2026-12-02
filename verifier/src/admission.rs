@@ -7,11 +7,48 @@ use serde_json::Value;
 pub const MAX_TOKEN: usize = 16 * 1024 * 1024;
 pub const EAR_PROFILE: &str = "tag:github.com,2023:veraison/ear";
 pub const CONTEXT: &str = "attested-snapshot/1";
+pub const MEASURED_CONTEXT: &str = "attested-snapshot/2";
+pub const MEASURED_PROFILE: &str = "azure-hcl-rsa-sha256-boot-ima/2";
+pub const STRICT_CONTEXT: &str = "attested-snapshot/3";
+pub const STRICT_PROFILE: &str = "azure-hcl-rsa-sha256-ima-replay-vcek/3";
 pub const PRODUCER_PROFILE: &str = "azure-hcl-rsa-sha256-enrolled-pcr10/1";
+
+/// Caller-selected native appraisal contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotContext {
+    #[serde(rename = "attested-snapshot/1")]
+    Enrolled,
+    #[serde(rename = "attested-snapshot/2")]
+    Measured,
+    #[serde(rename = "attested-snapshot/3")]
+    Strict,
+}
+impl std::str::FromStr for SnapshotContext {
+    type Err = AdmissionError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            CONTEXT => Ok(Self::Enrolled),
+            MEASURED_CONTEXT => Ok(Self::Measured),
+            STRICT_CONTEXT => Ok(Self::Strict),
+            _ => Err(AdmissionError::Unsupported),
+        }
+    }
+}
+impl SnapshotContext {
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::Enrolled => PRODUCER_PROFILE,
+            Self::Measured => MEASURED_PROFILE,
+            Self::Strict => STRICT_PROFILE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expectation {
+    pub context: SnapshotContext,
+    pub profile: String,
     pub nonce: String,
     pub request_sha256: String,
     pub evidence_sha256: String,
@@ -129,7 +166,10 @@ pub fn admit_result(
         return Err(AdmissionError::Malformed);
     }
     let association = &app["ear.veraison.annotated-evidence"]["confido-native-v4"];
-    if association["context"] != CONTEXT || association["profile"] != PRODUCER_PROFILE {
+    if expected.profile != expected.context.profile()
+        || association["context"] != serde_json::json!(expected.context)
+        || association["profile"] != expected.profile
+    {
         return Err(AdmissionError::Unsupported);
     }
     for (key, want) in [
@@ -160,6 +200,8 @@ mod tests {
     fn fixture(status: &str) -> (Vec<u8>, Vec<u8>, Expectation) {
         let key = signature::Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
         let e = Expectation {
+            context: SnapshotContext::Enrolled,
+            profile: PRODUCER_PROFILE.into(),
             nonce: base64::encode_config([7; 32], base64::URL_SAFE),
             request_sha256: "1".repeat(64),
             evidence_sha256: "2".repeat(64),
@@ -240,7 +282,7 @@ mod contract_tests {
     #[test]
     fn independently_retained_request_bytes_and_nonce() {
         let nonce = [7; 32];
-        let inner = br#"{ "profile" : "opaque untrusted data" }"#;
+        let inner = br#"{ "profile" : "azure-hcl-rsa-sha256-enrolled-pcr10/1" }"#;
         let raw = format!(
             r#"{{"schema_version":4,"context":"attested-snapshot/1","nonce":"{}","evidence":{},"material_sha256":"{}","model_sha256":"{}"}}"#,
             base64::encode(nonce),
@@ -249,6 +291,7 @@ mod contract_tests {
             "2".repeat(64)
         );
         let e = Expectation::for_request(
+            SnapshotContext::Enrolled,
             raw.as_bytes(),
             &nonce,
             &"1".repeat(64),
@@ -259,6 +302,7 @@ mod contract_tests {
         .unwrap();
         assert_eq!(e.evidence_sha256, sha256(inner));
         assert!(Expectation::for_request(
+            SnapshotContext::Enrolled,
             raw.as_bytes(),
             &[8; 32],
             &"1".repeat(64),
@@ -273,6 +317,8 @@ mod contract_tests {
         use ring::signature::KeyPair;
         let key = signature::Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
         let e = Expectation {
+            context: SnapshotContext::Enrolled,
+            profile: PRODUCER_PROFILE.into(),
             nonce: base64::encode_config([7; 32], base64::URL_SAFE),
             request_sha256: "1".repeat(64),
             evidence_sha256: "2".repeat(64),
@@ -282,6 +328,14 @@ mod contract_tests {
             not_after: 20,
         };
         let claims = serde_json::json!({"eat_profile":EAR_PROFILE,"iat":15,"eat_nonce":e.nonce,"submods":{"SEVSNP":{"ear.status":"none","ear.trustworthiness-vector":{},"ear.veraison.annotated-evidence":{"confido-native-v4":{"context":CONTEXT,"profile":PRODUCER_PROFILE,"request_sha256":e.request_sha256,"evidence_sha256":e.evidence_sha256,"material_sha256":e.material_sha256,"model_sha256":e.model_sha256}}}}});
+        let mut stronger = e.clone();
+        stronger.context = SnapshotContext::Measured;
+        stronger.profile = MEASURED_PROFILE.into();
+        let original = signed(claims.clone(), |_| {});
+        assert_eq!(
+            admit_result(&original, key.public_key().as_ref(), &stronger, 15).unwrap_err(),
+            AdmissionError::Unsupported
+        );
         for variant in [
             "nonce",
             "material_sha256",

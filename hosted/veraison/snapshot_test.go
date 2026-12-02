@@ -5,11 +5,14 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"github.com/google/go-sev-guest/kds"
 	"testing"
 	"time"
 
@@ -28,6 +31,22 @@ import (
 // All keys and platform statements belong to an explicit synthetic trust domain.
 // The operator enrolls its ARK through the actual CoRIM path, without bypasses.
 func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
+	return makeSnapshot(t, false, nil)
+}
+func makeSnapshot(t *testing.T, measured bool, change func(*SnapshotEvidence)) ([]byte, SnapshotEvidence, []byte) {
+	return signedSnapshot(t, measured, change, tpm2.AlgSHA256)
+}
+func signedSnapshot(t *testing.T, measured bool, change func(*SnapshotEvidence), bank tpm2.Algorithm) ([]byte, SnapshotEvidence, []byte) {
+	return signFixture(t, measured, change, bank, nil)
+}
+
+type strictFixture struct {
+	report        string
+	isolateReplay bool
+	floor         uint64
+}
+
+func signFixture(t *testing.T, measured bool, change func(*SnapshotEvidence), bank tpm2.Algorithm, strict *strictFixture) ([]byte, SnapshotEvidence, []byte) {
 	t.Helper()
 	ak, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -39,7 +58,42 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 	copy(reportData[:], hash[:])
 	raw := stest.TestRawReport(reportData)
 	binary.LittleEndian.PutUint64(raw[8:], abi.SnpPolicyToBytes(abi.SnpPolicy{}))
-	signer, err := stest.DefaultTestOnlyCertChain("Milan-B1", time.Now().Add(-time.Hour))
+	when := time.Now().Add(-time.Hour)
+	builder := stest.AmdSignerBuilder{Keys: stest.DefaultAmdKeys(), ProductName: "Milan-B1", CSPID: "go-sev-guest", ArkCreationTime: when, AskCreationTime: when, AsvkCreationTime: when, VcekCreationTime: when, VlekCreationTime: when}
+	if strict != nil {
+		builder.HWID[0] = 42
+		builder.TCB = 2
+		builder.VcekCustom.Extensions = stest.CustomExtensions(kds.TCBParts{BlSpl: 2}, builder.HWID[:], "", "Milan-B1")
+		copy(raw[416:480], builder.HWID[:])
+		raw[384] = 2                          // Reported BL SPL matches certified BL SPL.
+		raw[56], raw[480], raw[496] = 4, 4, 1 // Current, Committed and Launch have distinct roles.
+		switch strict.report {
+		case "hwid":
+			raw[416]++
+		case "masked":
+			clear(raw[416:480])
+		case "lower":
+			raw[384]--
+		case "higher":
+			raw[384]++
+		case "provisional":
+			raw[480]--
+		case "missing", "malformed":
+			exts := builder.VcekCustom.Extensions
+			for i, x := range exts {
+				if x.Id.Equal(kds.OidBlSpl) {
+					if strict.report == "missing" {
+						exts = append(exts[:i], exts[i+1:]...)
+					} else {
+						exts[i].Value = []byte{2, 1}
+					}
+					break
+				}
+			}
+			builder.VcekCustom.Extensions = exts
+		}
+	}
+	signer, err := builder.TestOnlyCertChain()
 	if err != nil {
 		t.Fatal("platform chain")
 	}
@@ -72,7 +126,49 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 		ev.PCRs = append(ev.PCRs, bytes.Repeat([]byte{byte(i)}, 32))
 	}
 	nonce := bytes.Repeat([]byte{7}, 32)
-	ima, err := canonicalIMA(ev.IMA)
+	if measured {
+		ev.Profile = MeasuredProfile
+		ev.IMA[0].FileHash = digest(bytes.Join(ev.PCRs[:10], nil))
+		ev.IMA[0].TemplateHash = ev.IMA[0].TemplateHash[:40]
+		for _, name := range []string{"a.ko", "b.ko"} {
+			entry := ev.IMA[0]
+			entry.Name = name
+			entry.Filename = name
+			ev.IMA = append(ev.IMA, entry)
+		}
+	}
+	if strict != nil {
+		ev.Profile = StrictProfile
+		pcr := make([]byte, 32)
+		for i, entry := range ev.IMA {
+			data, ok := imaNGData(entry)
+			if !ok {
+				t.Fatal("strict fixture entry")
+			}
+			ev.IMA[i].TemplateHash = fmt.Sprintf("%x", sha1.Sum(data))
+			event := sha256.Sum256(data)
+			next := sha256.Sum256(append(pcr, event[:]...))
+			pcr = next[:]
+		}
+		ev.PCRs[10] = pcr
+	}
+	enrolledPCR := bytes.Clone(ev.PCRs[10])
+	if strict != nil && strict.isolateReplay && change != nil {
+		change(&ev)
+		enrolledPCR = bytes.Clone(ev.PCRs[10])
+		change = nil
+	}
+	baseline, err := canonicalIMA(ev.IMA, measured)
+	if err != nil {
+		t.Fatal("baseline")
+	}
+	baselineHash := sha256.Sum256(baseline)
+	if change != nil {
+		change(&ev)
+	}
+	// The synthetic producer signs even intentionally unsupported field encodings.
+	// Its fixture strings have no HTML characters requiring special escaping.
+	ima, err := json.Marshal(ev.IMA)
 	if err != nil {
 		t.Fatal("IMA")
 	}
@@ -82,7 +178,7 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 	extra := sha256.Sum256(transcript)
 	concat := bytes.Join(ev.PCRs, nil)
 	pcrHash := sha256.Sum256(concat)
-	att := tpm2.AttestationData{Magic: 0xff544347, Type: tpm2.TagAttestQuote, ExtraData: extra[:], AttestedQuoteInfo: &tpm2.QuoteInfo{PCRSelection: tpm2.PCRSelection{Hash: tpm2.AlgSHA256, PCRs: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}, PCRDigest: pcrHash[:]}}
+	att := tpm2.AttestationData{Magic: 0xff544347, Type: tpm2.TagAttestQuote, ExtraData: extra[:], AttestedQuoteInfo: &tpm2.QuoteInfo{PCRSelection: tpm2.PCRSelection{Hash: bank, PCRs: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}, PCRDigest: pcrHash[:]}}
 	ev.Message, err = att.Encode()
 	if err != nil {
 		t.Fatal("quote encode")
@@ -123,6 +219,14 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 			(*cm.Triples.AttestVerifKeys)[0].Environment.Class.Model = &signer.Ark.Subject.CommonName
 		}
 		if cm.Triples.ReferenceValues != nil {
+			if strict != nil {
+				for i, m := range ref.Measurements.Values {
+					id, _ := m.Key.GetKeyUint()
+					if id == 647 {
+						ref.Measurements.Values[i].Val.SVN = comid.MustNewTaggedMinSVN(strict.floor)
+					}
+				}
+			}
 			cm.Triples.ReferenceValues.Values = []comid.ValueTriple{*ref}
 			snap := *ref
 			snap.Environment.Class = comid.NewClassOID(snapshotOID)
@@ -131,11 +235,17 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 			for _, pair := range []struct {
 				key   uint64
 				value []byte
-			}{{10, ev.PCRs[10]}, {11, logHash[:]}} {
+			}{{10, enrolledPCR}, {11, baselineHash[:]}} {
 				m := comid.Measurement{}
 				m.Key, _ = comid.NewMkeyUint(pair.key)
 				d := comid.Digests{*comid.NewDigestIntAlg(1, pair.value)}
 				m.Val.Digests = &d
+				snap.Measurements.Values = append(snap.Measurements.Values, m)
+			}
+			if measured {
+				m := comid.Measurement{}
+				m.Key, _ = comid.NewMkeyUint(uint64(12))
+				m.Val.RawValue = comid.NewRawValueFromBytes(baseline)
 				snap.Measurements.Values = append(snap.Measurements.Values, m)
 			}
 			cm.Triples.ReferenceValues.Values = append(cm.Triples.ReferenceValues.Values, snap)
@@ -151,6 +261,16 @@ func snapshotFixture(t *testing.T) ([]byte, SnapshotEvidence, []byte) {
 	}
 	cfg.SchemaVersion = 2
 	cfg.Model.ID = SnapshotModel
+	if measured {
+		cfg.SchemaVersion = 3
+		if _, err := corim.UnmarshalAndValidateUnsignedCorimFromCBOR(cfg.CoRIM); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Model.ID = MeasuredModel
+	}
+	if strict != nil {
+		cfg.SchemaVersion, cfg.Model.ID = 4, StrictModel
+	}
 	return encode(cfg), ev, nonce
 }
 func TestAttestedSnapshot(t *testing.T) {
@@ -301,5 +421,95 @@ func TestSnapshotConcurrent(t *testing.T) {
 		if !<-results {
 			t.Fatal("snapshot invocation isolation failed")
 		}
+	}
+}
+
+func TestMeasuredSnapshot(t *testing.T) {
+	cases := []struct {
+		name, boot string
+		exact      bool
+		change     func(*SnapshotEvidence)
+	}{
+		{"positive", "match", true, nil},
+		{"boot_pcr", "mismatch", true, func(e *SnapshotEvidence) { e.PCRs[9][0] ^= 1 }},
+		{"absent", "missing", false, func(e *SnapshotEvidence) { e.IMA = e.IMA[1:] }},
+		{"ambiguous", "ambiguous", false, func(e *SnapshotEvidence) { e.IMA = append(e.IMA, e.IMA[0]) }},
+		{"missing_suffix", "match", false, func(e *SnapshotEvidence) { e.IMA = e.IMA[:2] }},
+		{"extra_duplicate", "match", false, func(e *SnapshotEvidence) { e.IMA = append(e.IMA, e.IMA[2]) }},
+		{"order", "match", false, func(e *SnapshotEvidence) { e.IMA[2], e.IMA[1] = e.IMA[1], e.IMA[2] }},
+		{"content", "match", false, func(e *SnapshotEvidence) { e.IMA[1].Filename = "different" }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, ev, nonce := makeSnapshot(t, true, c.change)
+			engine, err := New(testSigner(t), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			r := Request{4, MeasuredContext, nonce, encode(ev), engine.materialSHA256, engine.modelSHA256}
+			app := verifyEAR(t, engine, r).Submods["SEVSNP"]
+			var facts struct {
+				Measurement measurementComparison `json:"measurement"`
+			}
+			if app.VeraisonAnnotatedEvidence == nil || json.Unmarshal(encode((*app.VeraisonAnnotatedEvidence)["confido_authenticated_v1"]), &facts) != nil {
+				t.Fatal("authenticated comparison missing")
+			}
+			m := facts.Measurement
+			if m.Boot != c.boot || m.Exact != c.exact || m.Expected != 3 || m.Observed != len(ev.IMA) || (!c.exact && len(m.Differences) == 0) {
+				t.Fatalf("unexpected bounded comparison: %+v", m)
+			}
+			switch c.name {
+			case "order":
+				if len(m.Differences) != 2 || m.Differences[0].Index != 1 || m.Differences[1].Index != 2 {
+					t.Fatal("order diagnostics")
+				}
+			case "content":
+				if m.Differences[0].Index != 1 || len(m.Differences[0].Fields) != 1 || m.Differences[0].Fields[0] != "filename_hint" {
+					t.Fatal("field diagnostics")
+				}
+			case "extra_duplicate", "ambiguous":
+				if m.Differences[0].Index != 3 || m.Differences[0].Fields[0] != "extra" {
+					t.Fatal("suffix diagnostics")
+				}
+			case "missing_suffix":
+				if m.Differences[0].Index != 2 || m.Differences[0].Fields[0] != "missing" {
+					t.Fatal("missing diagnostics")
+				}
+			}
+			if (*app.Status == ear.TrustTierAffirming) != (c.name == "positive") {
+				t.Fatal("unexpected native status")
+			}
+		})
+	}
+}
+
+func TestMeasuredUnsupportedEncoding(t *testing.T) {
+	for _, variant := range []string{"sha1_file", "sha1_bank", "padding"} {
+		t.Run(variant, func(t *testing.T) {
+			bank := tpm2.AlgSHA256
+			if variant == "sha1_bank" {
+				bank = tpm2.AlgSHA1
+			}
+			cfg, ev, nonce := signedSnapshot(t, true, func(e *SnapshotEvidence) {
+				if variant == "sha1_file" {
+					e.IMA[0].Algorithm = "sha1"
+					e.IMA[0].FileHash = e.IMA[0].FileHash[:40]
+				}
+				if variant == "padding" {
+					e.HCL = append(e.HCL, 1)
+				}
+			}, bank)
+			engine, err := New(testSigner(t), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			r := Request{4, MeasuredContext, nonce, encode(ev), engine.materialSHA256, engine.modelSHA256}
+			app := verifyEAR(t, engine, r).Submods["SEVSNP"]
+			if *app.Status == ear.TrustTierAffirming {
+				t.Fatal("unsupported encoding affirmed")
+			}
+		})
 	}
 }
