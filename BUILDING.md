@@ -18,6 +18,10 @@ The portable verifier has no network runtime. The native client and Python SDK
 include rustls and certificate inspection; native test fixtures compile vendored
 OpenSSL. The CLI is a separate consumer of the client library.
 
+The optional [Veraison native backend](hosted/veraison/README.md#build-and-verification)
+has a separate Go module and pinned upstream preparation; it does not link Rust.
+Its SNP/EAR service and C library checks are independent of local SDK verification.
+
 ## Python SDK
 
 One wheel, `confido-client`, provides offline verification and live APIs through
